@@ -1,193 +1,214 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { AlertCircle, Lock, Compass, BookOpenText, Network, Layers, Trophy } from "lucide-react";
 import { FileUpload } from "@/components/FileUpload";
-import { PaperSummary } from "@/components/PaperSummary";
-import { KeyInsights } from "@/components/KeyInsights";
-import { SimplifiedExplanation } from "@/components/SimplifiedExplanation";
-import { Quiz } from "@/components/Quiz";
-import { PaperAnalysis } from "@/types";
-import { Button } from "@/components/ui/Button";
-import { Card, CardContent } from "@/components/ui/Card";
-import { BookOpen, RefreshCw, AlertCircle } from "lucide-react";
-import Link from "next/link";
+import { ProcessingView, type ProcessingStage } from "@/components/ProcessingView";
+import { StudyView } from "@/components/study/StudyView";
+import { extractDocument, PasswordRequiredError, type ExtractResult } from "@/lib/extract";
+import type { AnalyzeResponse } from "@/types";
 
-import { LoadingSpinner } from "@/components/LoadingSpinner";
-import { VisualConcepts } from "@/components/VisualConcepts";
+const STORAGE_KEY = "researched:last";
+const MAX_AUTO_RETRIES = 6;
+
+type Phase =
+    | { kind: "idle" }
+    | { kind: "working"; stage: ProcessingStage; message: string; percent: number; usedOcr: boolean; retryIn?: number }
+    | { kind: "password"; incorrect: boolean }
+    | { kind: "error"; message: string }
+    | { kind: "done"; data: AnalyzeResponse };
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export default function AnalyzePage() {
-    const [analysis, setAnalysis] = useState<PaperAnalysis | null>(null);
-    const [isLoading, setIsLoading] = useState(false);
-    const [error, setError] = useState<string | null>(null);
+    const [phase, setPhase] = useState<Phase>({ kind: "idle" });
+    const [file, setFile] = useState<File | null>(null);
+    const [password, setPassword] = useState("");
+    const runId = useRef(0);
 
-    const handleFileSelect = async (file: File) => {
-        // Check file size (10MB limit)
-        if (file.size > 10 * 1024 * 1024) {
-            setError("File is too large. Please upload a PDF under 10MB.");
-            return;
-        }
-
-        setIsLoading(true);
-        setError(null);
-
-        const formData = new FormData();
-        formData.append("file", file);
-
+    // Restore the last analysis so a refresh doesn't lose it.
+    useEffect(() => {
         try {
-            const response = await fetch("/api/analyze", {
-                method: "POST",
-                body: formData,
-            });
-
-            const contentType = response.headers.get("content-type");
-            if (!response.ok) {
-                if (contentType && contentType.includes("application/json")) {
-                    const errorData = await response.json();
-                    throw new Error(errorData.error || "Failed to analyze paper.");
-                } else {
-                    const text = await response.text();
-                    console.error("Non-JSON error response:", text.substring(0, 200));
-                    throw new Error(`Server error (${response.status}). Please check if the server is running correctly.`);
+            const saved = localStorage.getItem(STORAGE_KEY);
+            if (saved) {
+                const { data, fileName } = JSON.parse(saved);
+                if (data?.analysis) {
+                    setFile(new File([], fileName || "paper.pdf"));
+                    setPhase({ kind: "done", data });
                 }
             }
+        } catch {}
+    }, []);
 
-            if (!contentType || !contentType.includes("application/json")) {
-                const text = await response.text();
-                console.error("Unexpected non-JSON response:", text.substring(0, 200));
-                throw new Error("Received an invalid response from the server. Please try again.");
+    const analyzeText = async (extracted: ExtractResult, usedOcr: boolean, id: number, fileName: string) => {
+        for (let attempt = 0; attempt <= MAX_AUTO_RETRIES; attempt++) {
+            setPhase({ kind: "working", stage: "ai", message: "", percent: 0, usedOcr });
+            const res = await fetch("/api/analyze", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ text: extracted.text, hash: extracted.hash, pages: extracted.pages, ocrPages: extracted.ocrPages }),
+            });
+            if (id !== runId.current) return;
+            const body = await res.json().catch(() => null);
+
+            if (res.ok && body?.analysis) {
+                setPhase({ kind: "done", data: body });
+                try {
+                    localStorage.setItem(STORAGE_KEY, JSON.stringify({ data: body, fileName }));
+                } catch {}
+                return;
             }
-
-            const data: PaperAnalysis = await response.json();
-            setAnalysis(data);
-        } catch (err: any) {
-            console.error("Fetch Error:", err);
-            setError(err.message);
-        } finally {
-            setIsLoading(false);
+            if (res.status === 429 && attempt < MAX_AUTO_RETRIES) {
+                let wait = Math.min(Number(body?.retryAfter) || 15, 60);
+                while (wait > 0) {
+                    if (id !== runId.current) return;
+                    setPhase({ kind: "working", stage: "waiting", message: "", percent: 0, usedOcr, retryIn: wait });
+                    await sleep(1000);
+                    wait--;
+                }
+                continue;
+            }
+            throw new Error(body?.error || `The server returned an error (${res.status}). Please try again.`);
         }
     };
 
-    const handleReset = () => {
-        setAnalysis(null);
-        setError(null);
+    const start = async (f: File, pwd?: string) => {
+        const id = ++runId.current;
+        setFile(f);
+        let usedOcr = false;
+        setPhase({ kind: "working", stage: "reading", message: "Opening file…", percent: 0, usedOcr });
+        try {
+            const extracted = await extractDocument(
+                f,
+                (p) => {
+                    if (id !== runId.current) return;
+                    if (p.stage === "ocr") usedOcr = true;
+                    setPhase({ kind: "working", stage: p.stage, message: p.message, percent: p.percent, usedOcr });
+                },
+                pwd
+            );
+            if (extracted.text.replace(/\s/g, "").length < 200) {
+                throw new Error(
+                    "We couldn't find readable text in this file, even after trying text recognition. Is it a photo-only or blank document?"
+                );
+            }
+            await analyzeText(extracted, usedOcr, id, f.name);
+        } catch (err) {
+            if (id !== runId.current) return;
+            if (err instanceof PasswordRequiredError) {
+                setPhase({ kind: "password", incorrect: err.incorrect });
+                return;
+            }
+            const message = err instanceof TypeError ? "Couldn't reach the server. Check your connection and try again." : (err as Error).message;
+            setPhase({ kind: "error", message });
+        }
     };
 
+    const reset = () => {
+        runId.current++;
+        setPhase({ kind: "idle" });
+        setFile(null);
+        setPassword("");
+        try {
+            localStorage.removeItem(STORAGE_KEY);
+        } catch {}
+    };
+
+    if (phase.kind === "done" && file) {
+        return (
+            <div className="mx-auto max-w-7xl px-4 pb-24 pt-24 md:pt-28">
+                <StudyView data={phase.data} fileName={file.name} onReset={reset} />
+            </div>
+        );
+    }
+
     return (
-        <div className="min-h-screen bg-zinc-50 dark:bg-black">
-            {/* Header */}
-            <header className="sticky top-0 z-40 bg-white/80 dark:bg-black/80 backdrop-blur-md border-b border-zinc-100 dark:border-zinc-800">
-                <div className="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between">
-                    <Link href="/" className="flex items-center space-x-2">
-                        <div className="w-8 h-8 bg-gradient-to-br from-primary-blue to-accent-purple rounded-lg flex items-center justify-center">
-                            <BookOpen className="w-5 h-5 text-white" />
+        <div className="mx-auto flex min-h-[calc(100vh-4rem)] max-w-3xl flex-col items-center justify-center px-4 pb-20 pt-28">
+            <div className="mb-10 text-center">
+                <h1 className="text-4xl font-bold tracking-tight md:text-5xl">Understand any paper in 15 minutes</h1>
+                <p className="mx-auto mt-4 max-w-xl text-lg text-zinc-500">
+                    Upload a research paper and get a guided learning path: overview, story, visual map, flashcards and a quiz.
+                </p>
+            </div>
+
+            {phase.kind === "working" && file ? (
+                <ProcessingView
+                    fileName={file.name}
+                    stage={phase.stage}
+                    message={phase.message}
+                    percent={phase.percent}
+                    usedOcr={phase.usedOcr}
+                    retryIn={phase.retryIn}
+                />
+            ) : phase.kind === "password" && file ? (
+                <form
+                    onSubmit={(e) => {
+                        e.preventDefault();
+                        start(file, password);
+                    }}
+                    className="w-full max-w-md animate-fade-in rounded-3xl border border-zinc-200 bg-white p-8 dark:border-zinc-800 dark:bg-zinc-900"
+                >
+                    <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-100 text-amber-600 dark:bg-amber-900/30">
+                        <Lock className="h-6 w-6" />
+                    </div>
+                    <h2 className="text-xl font-bold">This PDF is password protected</h2>
+                    <p className="mt-1 text-sm text-zinc-500">
+                        Enter the password to open <b>{file.name}</b>. It stays in your browser and is never uploaded.
+                    </p>
+                    <input
+                        type="password"
+                        autoFocus
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        className="mt-5 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 outline-none focus:border-primary-blue focus:ring-2 focus:ring-primary-blue/20 dark:border-zinc-700"
+                        placeholder="PDF password"
+                    />
+                    {phase.incorrect && <p className="mt-2 text-sm text-rose-600">That password didn&apos;t work. Try again.</p>}
+                    <div className="mt-5 flex gap-3">
+                        <button type="button" onClick={reset} className="flex-1 rounded-xl border border-zinc-200 py-3 font-semibold dark:border-zinc-700">
+                            Cancel
+                        </button>
+                        <button type="submit" disabled={!password} className="flex-1 rounded-xl bg-primary-blue py-3 font-semibold text-white disabled:opacity-50">
+                            Unlock
+                        </button>
+                    </div>
+                </form>
+            ) : (
+                <div className="w-full space-y-4">
+                    {phase.kind === "error" && (
+                        <div className="flex animate-slide-up items-start gap-3 rounded-2xl border border-rose-200 bg-rose-50 p-4 dark:border-rose-900/50 dark:bg-rose-950/20">
+                            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
+                            <div className="flex-1">
+                                <p className="font-semibold text-rose-800 dark:text-rose-300">We couldn&apos;t analyze that file</p>
+                                <p className="text-sm text-rose-700/80 dark:text-rose-300/80">{phase.message}</p>
+                            </div>
+                            {file && (
+                                <button onClick={() => start(file)} className="shrink-0 rounded-full bg-rose-600 px-4 py-1.5 text-sm font-semibold text-white">
+                                    Retry
+                                </button>
+                            )}
                         </div>
-                        <span className="text-xl font-bold tracking-tight">Researched</span>
-                    </Link>
-                    {analysis && (
-                        <Button variant="outline" size="sm" onClick={handleReset} className="rounded-full">
-                            <RefreshCw className="w-4 h-4 mr-2" />
-                            New Analysis
-                        </Button>
                     )}
+                    <FileUpload onFileSelect={(f) => start(f)} />
+
+                    <div className="grid grid-cols-5 gap-2 pt-6 text-center text-xs text-zinc-500">
+                        {[
+                            { icon: Compass, label: "Overview" },
+                            { icon: BookOpenText, label: "Story" },
+                            { icon: Network, label: "Visual map" },
+                            { icon: Layers, label: "Flashcards" },
+                            { icon: Trophy, label: "Quiz" },
+                        ].map((x) => (
+                            <div key={x.label} className="flex flex-col items-center gap-2">
+                                <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white shadow-sm ring-1 ring-zinc-200 dark:bg-zinc-900 dark:ring-zinc-800">
+                                    <x.icon className="h-5 w-5 text-primary-blue" />
+                                </span>
+                                {x.label}
+                            </div>
+                        ))}
+                    </div>
                 </div>
-            </header>
-
-            <main className="max-w-7xl mx-auto px-4 py-8 md:py-12">
-                {!analysis ? (
-                    <div className="flex flex-col items-center justify-center space-y-12 py-20">
-                        <div className="text-center space-y-4 max-w-2xl">
-                            <h1 className="text-4xl font-bold tracking-tight">
-                                Analyze your research paper
-                            </h1>
-                            <p className="text-lg text-zinc-500 dark:text-zinc-400">
-                                Upload a PDF to get an AI-driven breakdown of the methodology,
-                                results, and key takeaways, plus an interactive quiz.
-                            </p>
-                        </div>
-
-                        <FileUpload onFileSelect={handleFileSelect} isLoading={isLoading} />
-
-                        {isLoading && <LoadingSpinner />}
-
-                        {error && (
-                            <div className="w-full max-w-2xl animate-slide-up">
-                                <Card className="border-red-100 dark:border-red-900/30 bg-red-50/50 dark:bg-red-950/10">
-                                    <CardContent className="p-6 flex items-center space-x-4">
-                                        <div className="p-3 rounded-full bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-400">
-                                            <AlertCircle className="w-6 h-6" />
-                                        </div>
-                                        <div className="flex-1">
-                                            <h4 className="font-bold text-red-800 dark:text-red-300">Analysis Failed</h4>
-                                            <p className="text-sm text-red-600 dark:text-red-400 font-medium">{error}</p>
-                                        </div>
-                                        <Button variant="outline" size="sm" onClick={() => setError(null)} className="border-red-200 hover:bg-red-100 dark:border-red-800 dark:hover:bg-red-900/30">
-                                            Dismiss
-                                        </Button>
-                                    </CardContent>
-                                </Card>
-                            </div>
-                        )}
-                    </div>
-                ) : (
-                    <div className="space-y-24 pb-24 animate-fade-in">
-                        {/* Summary Section */}
-                        <section className="space-y-4">
-                            <div className="text-center space-y-2 mb-8">
-                                <span className="text-sm font-black uppercase tracking-[0.2em] text-primary-blue/60">Phase 1</span>
-                                <h2 className="text-3xl font-bold italic">Core Comprehension</h2>
-                            </div>
-                            <PaperSummary analysis={analysis} />
-                        </section>
-
-                        {/* Visual Mind Map */}
-                        <section>
-                            <div className="text-center space-y-2 mb-8">
-                                <span className="text-sm font-black uppercase tracking-[0.2em] text-accent-purple/60">Phase 2</span>
-                                <h2 className="text-3xl font-bold italic">Visual Logic</h2>
-                            </div>
-                            <VisualConcepts
-                                title="Conceptual Mind Map"
-                                mainConcept={analysis.fieldOfStudy || "Research Area"}
-                                relatedConcepts={analysis.keyInsights}
-                            />
-                        </section>
-
-                        {/* Key Insights Grid */}
-                        <section className="space-y-4">
-                            <div className="text-center space-y-2 mb-8">
-                                <span className="text-sm font-black uppercase tracking-[0.2em] text-primary-blue/60">Phase 3</span>
-                                <h2 className="text-3xl font-bold italic">Deep Takeaways</h2>
-                            </div>
-                            <KeyInsights insights={analysis.keyInsights} />
-                        </section>
-
-                        {/* Simplified Explanation */}
-                        <section className="space-y-4">
-                            <div className="text-center space-y-2 mb-8">
-                                <span className="text-sm font-black uppercase tracking-[0.2em] text-accent-purple/60">Phase 4</span>
-                                <h2 className="text-3xl font-bold italic">The Big Picture</h2>
-                            </div>
-                            <SimplifiedExplanation explanation={analysis.summary} />
-                        </section>
-
-                        {/* Quiz Section */}
-                        <section className="space-y-4 py-12 border-t border-zinc-200 dark:border-zinc-800">
-                            <div className="text-center space-y-2 mb-8">
-                                <span className="text-sm font-black uppercase tracking-[0.2em] text-primary-blue/60">Phase 5</span>
-                                <h2 className="text-3xl font-bold italic">Knowledge Mastery</h2>
-                                <p className="text-zinc-500">How much do you really remember?</p>
-                            </div>
-                            <Quiz questions={analysis.quiz} />
-                        </section>
-
-                        <div className="flex justify-center pt-8">
-                            <Button onClick={handleReset} variant="outline" size="lg" className="rounded-full px-12 font-bold tracking-tight">
-                                Analyze Another Paper
-                            </Button>
-                        </div>
-                    </div>
-                )}
-            </main>
+            )}
         </div>
     );
 }

@@ -1,104 +1,84 @@
 "use client";
 
 import React, { useCallback, useState } from "react";
-import { useDropzone } from "react-dropzone";
-import { Upload, FileText, X, AlertCircle } from "lucide-react";
+import { useDropzone, type FileRejection } from "react-dropzone";
+import { UploadCloud, FileText, ScanText, Lock } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { Button } from "./ui/Button";
+
+export const MAX_FILE_MB = 50;
 
 interface FileUploadProps {
     onFileSelect: (file: File) => void;
-    isLoading?: boolean;
+    disabled?: boolean;
 }
 
-export const FileUpload: React.FC<FileUploadProps> = ({ onFileSelect, isLoading }) => {
-    const [file, setFile] = useState<File | null>(null);
+export const FileUpload: React.FC<FileUploadProps> = ({ onFileSelect, disabled }) => {
     const [error, setError] = useState<string | null>(null);
 
-    const onDrop = useCallback((acceptedFiles: File[]) => {
-        if (acceptedFiles.length > 0) {
-            const selectedFile = acceptedFiles[0];
-            if (selectedFile.type === "application/pdf" ||
-                selectedFile.type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") {
-                setFile(selectedFile);
-                setError(null);
-                onFileSelect(selectedFile);
-            } else {
-                setError("Please upload a PDF or DOCX file.");
+    const onDrop = useCallback(
+        (accepted: File[], rejected: FileRejection[]) => {
+            if (rejected.length) {
+                const code = rejected[0].errors[0]?.code;
+                setError(
+                    code === "file-too-large"
+                        ? `That file is over ${MAX_FILE_MB} MB. Try a smaller copy of the paper.`
+                        : "Please upload a PDF, Word (.docx) or text file."
+                );
+                return;
             }
-        }
-    }, [onFileSelect]);
+            if (accepted[0]) {
+                setError(null);
+                onFileSelect(accepted[0]);
+            }
+        },
+        [onFileSelect]
+    );
 
     const { getRootProps, getInputProps, isDragActive } = useDropzone({
         onDrop,
         accept: {
-            'application/pdf': ['.pdf'],
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx']
+            "application/pdf": [".pdf"],
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"],
+            "text/plain": [".txt", ".md"],
         },
         maxFiles: 1,
-        disabled: isLoading
+        maxSize: MAX_FILE_MB * 1024 * 1024,
+        disabled,
     });
 
-    const removeFile = (e: React.MouseEvent) => {
-        e.stopPropagation();
-        setFile(null);
-        setError(null);
-    };
-
     return (
-        <div className="w-full max-w-2xl mx-auto animate-fade-in">
+        <div className="w-full">
             <div
                 {...getRootProps()}
                 className={cn(
-                    "relative group cursor-pointer rounded-2xl border-2 border-dashed transition-all duration-300 p-12 text-center",
-                    isDragActive ? "border-primary-blue bg-primary-blue/5 scale-[1.01]" : "border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700",
-                    isLoading && "opacity-50 cursor-not-allowed",
-                    file ? "border-solid border-primary-blue/50 bg-primary-blue/5" : ""
+                    "group relative cursor-pointer overflow-hidden rounded-3xl border-2 border-dashed bg-white p-10 text-center transition-all duration-300 md:p-14 dark:bg-zinc-900",
+                    isDragActive
+                        ? "scale-[1.01] border-primary-blue bg-primary-blue/5"
+                        : "border-zinc-300 hover:border-primary-blue/60 hover:shadow-xl hover:shadow-primary-blue/5 dark:border-zinc-700",
+                    disabled && "pointer-events-none opacity-50"
                 )}
             >
                 <input {...getInputProps()} />
-
-                <div className="flex flex-col items-center justify-center space-y-4">
-                    {!file ? (
-                        <>
-                            <div className="p-4 rounded-full bg-zinc-50 dark:bg-zinc-900 group-hover:scale-110 transition-transform duration-300">
-                                <Upload className="w-8 h-8 text-primary-blue" />
-                            </div>
-                            <div className="space-y-2">
-                                <p className="text-xl font-semibold">
-                                    {isDragActive ? "Drop your research paper here" : "Upload your research paper"}
-                                </p>
-                                <p className="text-zinc-500 dark:text-zinc-400">
-                                    Drag and drop your PDF or DOCX file, or click to browse
-                                </p>
-                            </div>
-                        </>
-                    ) : (
-                        <div className="flex items-center space-x-4 animate-slide-up">
-                            <div className="p-3 rounded-xl bg-primary-blue/10">
-                                <FileText className="w-10 h-10 text-primary-blue" />
-                            </div>
-                            <div className="text-left">
-                                <p className="text-lg font-medium truncate max-w-[200px]">{file.name}</p>
-                                <p className="text-sm text-zinc-500">{(file.size / 1024 / 1024).toFixed(2)} MB</p>
-                            </div>
-                            <button
-                                onClick={removeFile}
-                                className="p-2 hover:bg-zinc-200 dark:hover:bg-zinc-800 rounded-full transition-colors"
-                            >
-                                <X className="w-5 h-5 text-zinc-500" />
-                            </button>
-                        </div>
-                    )}
+                <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-primary-blue to-accent-purple text-white shadow-lg shadow-primary-blue/30 transition-transform duration-300 group-hover:-translate-y-1">
+                    <UploadCloud className="h-8 w-8" />
+                </div>
+                <p className="text-xl font-bold">{isDragActive ? "Drop it here" : "Drop your research paper here"}</p>
+                <p className="mt-1 text-zinc-500">
+                    or <span className="font-semibold text-primary-blue underline-offset-4 group-hover:underline">browse your files</span>
+                </p>
+                <div className="mt-6 flex flex-wrap justify-center gap-2 text-xs text-zinc-500">
+                    <span className="flex items-center gap-1 rounded-full bg-zinc-100 px-3 py-1 dark:bg-zinc-800">
+                        <FileText className="h-3 w-3" /> PDF, DOCX, TXT · up to {MAX_FILE_MB} MB
+                    </span>
+                    <span className="flex items-center gap-1 rounded-full bg-zinc-100 px-3 py-1 dark:bg-zinc-800">
+                        <ScanText className="h-3 w-3" /> Scanned PDFs supported
+                    </span>
+                    <span className="flex items-center gap-1 rounded-full bg-zinc-100 px-3 py-1 dark:bg-zinc-800">
+                        <Lock className="h-3 w-3" /> Password-protected PDFs
+                    </span>
                 </div>
             </div>
-
-            {error && (
-                <div className="mt-4 flex items-center space-x-2 text-red-500 animate-slide-up">
-                    <AlertCircle className="w-4 h-4" />
-                    <span className="text-sm">{error}</span>
-                </div>
-            )}
+            {error && <p className="mt-3 text-center text-sm font-medium text-rose-600">{error}</p>}
         </div>
     );
 };
