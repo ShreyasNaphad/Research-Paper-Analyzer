@@ -9,7 +9,7 @@ import { extractDocument, PasswordRequiredError, type ExtractResult } from "@/li
 import type { AnalyzeResponse } from "@/types";
 
 const STORAGE_KEY = "researched:last";
-const MAX_AUTO_RETRIES = 6;
+const MAX_AUTO_RETRIES = 8;
 
 type Phase =
     | { kind: "idle" }
@@ -58,8 +58,10 @@ export default function AnalyzePage() {
                 } catch {}
                 return;
             }
-            if (res.status === 429 && attempt < MAX_AUTO_RETRIES) {
-                let wait = Math.min(Number(body?.retryAfter) || 15, 60);
+            // 429 = all models busy; 502/504 = the host cut off a slow request. Both are worth retrying.
+            const retryable = res.status === 429 || res.status === 502 || res.status === 504;
+            if (retryable && attempt < MAX_AUTO_RETRIES) {
+                let wait = Math.min(Number(body?.retryAfter) || (res.status === 429 ? 15 : 5), 60);
                 while (wait > 0) {
                     if (id !== runId.current) return;
                     setPhase({ kind: "working", stage: "waiting", message: "", percent: 0, usedOcr, retryIn: wait });

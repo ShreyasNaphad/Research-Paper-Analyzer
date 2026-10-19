@@ -15,7 +15,12 @@ const MODELS = (process.env.GROQ_MODELS || "openai/gpt-oss-120b,qwen/qwen3.8-27b
 
 const TEXT_BUDGET = Number(process.env.PAPER_CHAR_BUDGET || 18000);
 
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY, maxRetries: 0, timeout: 55_000 });
+// Hosts like Netlify end API calls after ~10s, so keep each request short and let the
+// browser retry instead of holding requests open. Raise these on hosts with longer limits.
+const GROQ_TIMEOUT_MS = Number(process.env.GROQ_TIMEOUT_MS || 25_000);
+const MAX_QUEUE_WAIT_MS = Number(process.env.QUEUE_WAIT_MS || 3_000);
+
+const groq = new Groq({ apiKey: process.env.GROQ_API_KEY, maxRetries: 0, timeout: GROQ_TIMEOUT_MS });
 
 // --- small in-memory state (per server instance) ---
 const cache = new Map<string, { analysis: PaperAnalysis; model: string }>();
@@ -56,7 +61,6 @@ class AllBusyError extends Error {
 // One paper uses most of a model's per-minute token budget, so each model works on one
 // paper at a time and other requests wait in line for the next free model.
 const busy = new Set<string>();
-const MAX_QUEUE_WAIT_MS = 45_000;
 const TOKENS_PER_PAPER = 7000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
